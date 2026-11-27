@@ -55,6 +55,8 @@ function mapError(err: unknown): SourceError {
     case "OverconstrainedError":
     case "ConstraintNotSatisfiedError":
       return new SourceError("UNSUPPORTED_CONSTRAINTS", message);
+    case "AbortError":
+      return new SourceError("PLAYBACK_FAILED", message);
     default:
       return new SourceError("FAILED_UNKNOWN", `${name}: ${message}`);
   }
@@ -80,6 +82,10 @@ export class LiveCameraSource implements ImageSource {
   #canvas: HTMLCanvasElement | null = null;
   #lastCaptureSize: { width: number; height: number } | null = null;
   #lastSwitchMs = 0;
+  /** start() が走っている間の約束。権限ダイアログ中の二重起動を防ぐ(D-047) */
+  #starting: Promise<void> | null = null;
+  /** 直近の再生失敗。映像が出ないときの手がかりとして診断に出す */
+  #lastPlayError: string | null = null;
 
   constructor(options: LiveCameraOptions) {
     this.#video = options.video;
@@ -94,26 +100,74 @@ export class LiveCameraSource implements ImageSource {
     return tracks && tracks.length > 0 ? tracks[0] : null;
   }
 
+  /**
+   * カメラを開く。二重に呼ばれたら、走っている方の結果を返す。
+   *
+   * iOS の権限ダイアログが出ている間、画面が隠れた扱いになることがある。
+   * そこで復帰処理が走ると start() が重なり、片方の `play()` が
+   * もう片方に中断されて `AbortError` になる(D-047)。
+   */
   async start(): Promise<void> {
+    if (this.#starting) return this.#starting;
+    this.#starting = this.#open().finally(() => {
+      this.#starting = null;
+    });
+    return this.#starting;
+  }
+
+  async #open(): Promise<void> {
     if (!globalThis.isSecureContext) {
       throw new SourceError("UNSUPPORTED_INSECURE_CONTEXT", "HTTPS でないとカメラを使えません");
     }
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       throw new SourceError("UNSUPPORTED_NO_GETUSERMEDIA");
     }
+
     try {
       const constraint = this.#switchOnCapture ? this.#preview : this.#capture;
       this.#stream = await navigator.mediaDevices.getUserMedia({
         audio: false, // 音声トラックは一切要求しない(NG-05)
         video: { facingMode: { ideal: "environment" }, ...constraint },
       });
-      this.#video.srcObject = this.#stream;
-      this.#video.playsInline = true;
-      this.#video.muted = true;
-      await this.#video.play();
     } catch (err) {
       this.stop();
       throw mapError(err);
+    }
+
+    this.#video.srcObject = this.#stream;
+    this.#video.playsInline = true;
+    this.#video.muted = true;
+    // ダイアログが閉じた後にメタデータが来ることがある。そのときにもう一度試す
+    this.#video.addEventListener("loadedmetadata", this.#retryPlay, { once: true });
+    await this.ensurePlaying();
+
+    // 再生に失敗していても、映像トラックが生きていれば起動は成功とみなす。
+    // autoplay + muted + playsinline なので、ダイアログが閉じれば要素側で動き出す
+    if (!this.isRunning()) {
+      const detail = this.#lastPlayError;
+      this.stop();
+      throw new SourceError("PLAYBACK_FAILED", detail ?? "カメラの映像が得られませんでした");
+    }
+  }
+
+  #retryPlay = (): void => {
+    void this.ensurePlaying();
+  };
+
+  /**
+   * 止まっていれば再生を試みる。失敗しても例外にしない。
+   *
+   * iOS では権限ダイアログが出ている間に `play()` が `AbortError` で落ちることがあるが、
+   * 映像トラック自体は生きている。ここで致命扱いにすると、
+   * カメラが点いたままエラー画面に戻るという最悪の形になる。
+   */
+  async ensurePlaying(): Promise<void> {
+    if (!this.#video.paused) return;
+    try {
+      await this.#video.play();
+      this.#lastPlayError = null;
+    } catch (err) {
+      this.#lastPlayError = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
     }
   }
 
@@ -206,6 +260,7 @@ export class LiveCameraSource implements ImageSource {
   }
 
   stop(): void {
+    this.#video.removeEventListener("loadedmetadata", this.#retryPlay);
     const stream = this.#stream;
     if (stream) stream.getTracks().forEach((t) => t.stop());
     this.#stream = null;
@@ -227,6 +282,8 @@ export class LiveCameraSource implements ImageSource {
         switchOnCapture: this.#switchOnCapture,
         lastSwitchMs: this.#lastSwitchMs,
         torchAvailable: this.isTorchAvailable(),
+        playing: !this.#video.paused,
+        lastPlayError: this.#lastPlayError ?? "なし",
       },
     };
   }

@@ -10,6 +10,7 @@ export type SourceFailureReason =
   | "NO_CAMERA"
   | "CAMERA_BUSY"
   | "UNSUPPORTED_CONSTRAINTS"
+  | "PLAYBACK_FAILED"
   | "NOT_STARTED"
   | "DECODE_FAILED"
   | "FAILED_UNKNOWN";

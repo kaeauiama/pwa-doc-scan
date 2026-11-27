@@ -160,6 +160,7 @@ function describe(err: unknown): { code: string; message: string } {
       NO_CAMERA: "カメラが見つかりません。",
       CAMERA_BUSY: "カメラを他のアプリが使用中です。",
       UNSUPPORTED_CONSTRAINTS: "この端末では要求した解像度を使えません。",
+      PLAYBACK_FAILED: "カメラの映像を表示できませんでした。",
       NOT_STARTED: "カメラの準備ができていません。",
       DECODE_FAILED: "この画像を読み込めませんでした。",
       FAILED_UNKNOWN: "原因不明の失敗です。",
@@ -239,27 +240,55 @@ function runLiveDetection(): void {
 
 /* ---------------- 撮影 ---------------- */
 
-async function startCamera(): Promise<boolean> {
-  camera = new LiveCameraSource({ video: preview });
+/**
+ * `aborted` は「開けたが、待っている間に不要になった」。失敗ではない。
+ * 権限ダイアログの最中に画面が隠れた扱いになると、ここを通る(D-047)。
+ */
+type StartOutcome = "started" | "aborted" | "failed";
+
+async function startCamera(): Promise<StartOutcome> {
+  const source = new LiveCameraSource({ video: preview });
+  camera = source;
   try {
-    await camera.start();
+    await source.start();
   } catch (err) {
-    camera = null;
+    // 掴みかけたストリームを残さない。カメラが点いたままになるのを防ぐ
+    source.stop();
+    if (camera === source) camera = null;
     fail("カメラ開始", err);
-    return false;
+    return "failed";
   }
+
+  // 待っている間に撮影をやめた、または画面が隠れた
+  if (!wantCamera || document.visibilityState !== "visible") {
+    source.stop();
+    if (camera === source) camera = null;
+    return "aborted";
+  }
+
+  camera = source;
   show("capture");
-  $("btn-torch").hidden = !camera.isTorchAvailable();
+  $("btn-torch").hidden = !source.isTorchAvailable();
   liveQuad = null;
   detectBadge.textContent = "枠を探しています…";
   runLiveDetection();
-  return true;
+  return "started";
 }
 
-function stopCamera(): void {
+/**
+ * 映像を手放すだけ。「撮影したい」という意図は残す。
+ * 画面が隠れている間はこれを使い、戻ったら開き直す。
+ */
+function releaseCamera(): void {
   stopLiveDetection();
   camera?.stop();
   camera = null;
+}
+
+/** 撮影をやめる。意図ごと消すので、画面が戻っても勝手には開かない */
+function stopCamera(): void {
+  wantCamera = false;
+  releaseCamera();
 }
 
 /** 撮影した画像を四隅の調整画面に載せる */
@@ -819,6 +848,12 @@ globalThis.addEventListener("beforeunload", (event) => {
 let awaitingFirstOpen = false;
 
 /**
+ * 利用者が撮影したがっているか。画面が隠れても消えない「意図」の記録。
+ * 映像を手放すこと(releaseCamera)と、撮影をやめること(stopCamera)を分けるために要る。
+ */
+let wantCamera = false;
+
+/**
  * 表示状態に合わせてカメラを開閉する。
  *
  * 隠れたら止める(HC-2。見ていない間は映像を受け取らない)。
@@ -827,19 +862,23 @@ let awaitingFirstOpen = false;
  */
 function syncCameraToVisibility(): void {
   if (document.visibilityState !== "visible") {
-    stopCamera();
+    // 意図は残す。戻ってきたら開き直す
+    releaseCamera();
     return;
   }
   if (awaitingFirstOpen) {
     awaitingFirstOpen = false;
     // その間に利用者が別の画面へ行っていたら邪魔しない
-    if (!views.menu.hidden) {
-      show("capture");
-      void openCamera();
-    }
+    if (!views.menu.hidden) void openCamera();
     return;
   }
-  if (!views.capture.hidden && !camera?.isRunning()) void openCamera();
+  if (!wantCamera) return;
+  if (!camera?.isRunning()) {
+    void openCamera();
+    return;
+  }
+  // 映像は生きているのに止まっている(権限ダイアログ中に play() が中断された等)
+  void camera.ensurePlaying();
 }
 
 document.addEventListener("visibilitychange", syncCameraToVisibility);
@@ -860,8 +899,22 @@ if (isStandalone()) {
  * カメラを開き、だめならメニューを見せる(D-045)。
  * 失敗の理由コードは `startCamera` 側でトーストと診断に残る。
  */
+/** 同時に 2 つ開きにいかないための錠 */
+let openingCamera = false;
+
 async function openCamera(): Promise<void> {
-  if (!(await startCamera())) show("menu");
+  if (openingCamera) return;
+  openingCamera = true;
+  wantCamera = true;
+  try {
+    if ((await startCamera()) === "failed") {
+      wantCamera = false;
+      show("menu");
+    }
+    // aborted のときは何もしない。画面が戻れば syncCameraToVisibility が開き直す
+  } finally {
+    openingCamera = false;
+  }
 }
 
 refreshPagesBadge();
